@@ -1,12 +1,15 @@
 name: YggMesh release
 
 # Static binaries of this branch for the YggMesh routers and exit nodes
-# (https://github.com/ed-asriyan/YggMesh). To release, push a tag
-# "yggmesh-<upstream version>-<build>", e.g. yggmesh-0.3.3-1. The names of the
-# files are the ones of the upstream releases, their checksums are in the notes.
+# (https://github.com/ed-asriyan/YggMesh). Every push to the branch builds them
+# as artifacts. To release, create a tag "yggmesh-<upstream version>-<build>" on
+# it, e.g. yggmesh-0.3.3-1 (git push, or a new release on GitHub): the binaries
+# are attached to its release, their checksums are in SHA256SUMS. The names of
+# the files are the ones of the upstream releases.
 
 on:
   push:
+    branches: [yggmesh]
     tags: ["yggmesh-*"]
   workflow_dispatch:
 
@@ -66,11 +69,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          {
-            echo "Yggdrasil-ng with tunnel routing (CKR) that can be changed at runtime, for YggMesh."
-            echo '```'
-            sha256sum yggdrasil-*
-            echo '```'
-          } > notes.md
-          gh release create "$GITHUB_REF_NAME" yggdrasil-* \
-            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file notes.md
+          sha256sum yggdrasil-* | tee SHA256SUMS
+          export GH_REPO="$GITHUB_REPOSITORY"
+          # The release is there already if the tag was created with one
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
+              --notes "Yggdrasil-ng with tunnel routing (CKR) that can be changed at runtime, for YggMesh."
+          gh release upload "$GITHUB_REF_NAME" yggdrasil-* SHA256SUMS --clobber
