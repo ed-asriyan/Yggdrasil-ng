@@ -8,6 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::address::{addr_for_key, subnet_for_key};
 use crate::core::Core;
+#[cfg(feature = "ckr")]
+use crate::ckr::TunnelRouting;
 
 /// JSON-RPC request format.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -29,6 +31,14 @@ pub struct AdminResponse {
     pub response: serde_json::Value,
 }
 
+/// What the requests work on.
+#[derive(Clone)]
+struct Context {
+    core: Arc<Core>,
+    #[cfg(feature = "ckr")]
+    tunnel_routing: Option<Arc<TunnelRouting>>,
+}
+
 /// Admin socket for monitoring and controlling the node.
 pub struct AdminSocket {
     cancel: CancellationToken,
@@ -38,7 +48,14 @@ pub struct AdminSocket {
 impl AdminSocket {
     /// Start the admin socket on the given address.
     /// Address format: "tcp://host:port"
-    pub async fn new(listen_addr: &str, core: Arc<Core>) -> Result<Self, String> {
+    ///
+    /// `tunnel_routing`: what getTunnelRouting and setTunnelRouting work on;
+    /// without it they return an error.
+    pub async fn new(
+        listen_addr: &str,
+        core: Arc<Core>,
+        #[cfg(feature = "ckr")] tunnel_routing: Option<Arc<TunnelRouting>>,
+    ) -> Result<Self, String> {
         if listen_addr.is_empty() || listen_addr == "none" {
             return Ok(Self {
                 cancel: CancellationToken::new(),
@@ -59,6 +76,11 @@ impl AdminSocket {
             .map_err(|e| format!("admin local_addr: {}", e))?;
         tracing::info!("Admin socket listening on tcp://{}", actual_addr);
 
+        let ctx = Context {
+            core,
+            #[cfg(feature = "ckr")]
+            tunnel_routing,
+        };
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
 
@@ -69,9 +91,9 @@ impl AdminSocket {
                     result = listener.accept() => {
                         match result {
                             Ok((stream, _)) => {
-                                let core = core.clone();
+                                let ctx = ctx.clone();
                                 tokio::spawn(async move {
-                                    handle_admin_conn(stream, core).await;
+                                    handle_admin_conn(stream, ctx).await;
                                 });
                             }
                             Err(e) => {
@@ -103,7 +125,7 @@ const MAX_REQUEST_SIZE: u64 = 1024 * 1024;
 /// How long to wait for a complete request (matches yggdrasil-go: 10 seconds).
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
+async fn handle_admin_conn(stream: tokio::net::TcpStream, ctx: Context) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
 
@@ -156,7 +178,7 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
         };
 
         let keepalive = req.keepalive;
-        let result = handle_request(&req, &core).await;
+        let result = handle_request(&req, &ctx).await;
 
         let resp = match result {
             Ok(response) => AdminResponse {
@@ -181,11 +203,16 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
     }
 }
 
-async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_json::Value, String> {
+async fn handle_request(req: &AdminRequest, ctx: &Context) -> Result<serde_json::Value, String> {
+    let core = &ctx.core;
     match req.request.to_lowercase().as_str() {
-        "list" => Ok(serde_json::json!({
-            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "addpeer", "removepeer", "getdebug", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
-        })),
+        "list" => {
+            #[allow(unused_mut)]
+            let mut commands = vec!["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "addpeer", "removepeer", "getdebug", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"];
+            #[cfg(feature = "ckr")]
+            commands.extend(["gettunnelrouting", "settunnelrouting"]);
+            Ok(serde_json::json!({ "list": commands }))
+        }
 
         "getself" => {
             let routing_entries = core.routing_entries().await;
@@ -307,6 +334,32 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
                 })
                 .collect();
             Ok(serde_json::json!({ "sessions": sessions_json }))
+        }
+
+        #[cfg(feature = "ckr")]
+        "gettunnelrouting" => {
+            let config = ctx.tunnel_routing.as_ref().ok_or("tunnel routing is not available")?.config();
+            Ok(serde_json::json!({
+                "enabled": config.enable,
+                "yggdrasil_routing": config.yggdrasil_routing,
+                "install_system_routes": config.install_system_routes,
+                "remote_subnets": config.remote_subnets,
+            }))
+        }
+
+        // Replaces the whole table until the restart, the config file is not changed
+        #[cfg(feature = "ckr")]
+        "settunnelrouting" => {
+            let tunnel_routing = ctx.tunnel_routing.as_ref().ok_or("tunnel routing is not available")?;
+            let remote_subnets = match req.arguments.get("remote_subnets") {
+                // The control mode of the command line sends every argument as a string
+                Some(serde_json::Value::String(text)) => serde_json::from_str(text),
+                Some(value) => serde_json::from_value(value.clone()),
+                None => return Err("missing 'remote_subnets' argument".to_string()),
+            }
+            .map_err(|e| format!("invalid 'remote_subnets': {}", e))?;
+            tunnel_routing.set_remote_subnets(remote_subnets)?;
+            Ok(serde_json::json!({}))
         }
 
         "getmulticastinterfaces" => {

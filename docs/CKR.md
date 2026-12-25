@@ -48,6 +48,25 @@ Use "inetv4" to include the full list of IPv4 internet prefixes (excluding inter
 Use "inetv6" or "\~inetv6" similarly for IPv6 (expands to "2000::/3").
 The "!" prefix for exclusions applies to CKR ranges for both normal and "\~" prefixed includes. No "!inetv4" or "!inetv6" are supported.
 
+## Changing Routes at Runtime
+
+`remote_subnets` can be replaced through the admin socket without a restart: peerings, sessions and the traffic of the other routes are not interrupted.
+
+```bash
+yggdrasil getTunnelRouting
+yggdrasil setTunnelRouting remote_subnets='{"peer_public_key_hex": ["10.0.0.0/24", "~192.168.1.0/24"]}'
+```
+
+The argument is the **whole** new table, in the syntax of `remote_subnets` above: routes that are not in it are removed. `{}` removes all of them. An invalid table is rejected and the current one stays. System routes follow the table if `install_system_routes` is on.
+
+Over the socket itself `remote_subnets` may also be a JSON object instead of a string:
+
+```json
+{"request": "setTunnelRouting", "arguments": {"remote_subnets": {"peer_public_key_hex": ["10.0.0.0/24"]}}}
+```
+
+The change lasts until the daemon stops, the config file is not updated. The other `[tunnel_routing]` options are read only at startup; in particular CKR must be enabled there (`remote_subnets` may be empty).
+
 ## Exit-Node Setup
 
 This example shows how to route all internet traffic from a client through a VPS running Yggdrasil-ng with CKR.

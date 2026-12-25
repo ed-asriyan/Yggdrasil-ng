@@ -434,8 +434,28 @@ async fn run_node(
         None
     };
 
+    // From here on tunnel routing may be changed through the admin socket
+    #[cfg(feature = "ckr")]
+    let tunnel_routing = {
+        #[cfg(feature = "tun")]
+        let tun_name = tun.as_ref().map(|t| t.name().to_string());
+        #[cfg(not(feature = "tun"))]
+        let tun_name = None;
+        std::sync::Arc::new(yggdrasil::ckr::TunnelRouting::new(
+            config.tunnel_routing.clone(),
+            rwc.clone(),
+            *core.public_key(),
+            tun_name,
+        ))
+    };
+
     // Start admin socket
-    let admin = match AdminSocket::new(&config.admin_listen, core.clone()).await {
+    let admin = match AdminSocket::new(
+        &config.admin_listen,
+        core.clone(),
+        #[cfg(feature = "ckr")]
+        Some(tunnel_routing.clone()),
+    ).await {
         Ok(admin) => Some(admin),
         Err(e) => {
             tracing::warn!("Failed to start admin socket: {}", e);
@@ -468,17 +488,9 @@ async fn run_node(
     // Cleanup
     // Remove CKR routes before TUN is destroyed (critical on Windows where
     // routes don't auto-dissolve when the interface goes away).
-    // Use the name the adapter got, not a second derivation of if_name.
-    #[cfg(all(feature = "ckr", feature = "tun"))]
-    if config.tunnel_routing.enable {
-        if let Some(adapter) = tun.as_ref() {
-            yggdrasil::ckr::remove_routes(
-                &config.tunnel_routing,
-                adapter.name(),
-                core.public_key(),
-            );
-        }
-    }
+    // These are the routes in effect now, not the ones of the config file.
+    #[cfg(feature = "ckr")]
+    tunnel_routing.close();
 
     // Tear down TUN explicitly so the OS interface is removed before this
     // function returns. Dropping TunAdapter alone is not enough: its tokio
@@ -573,6 +585,11 @@ fn print_ctl_commands() {
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
     println!("  Peer management:");
     println!("    addPeer uri=<URI>, removePeer uri=<URI>");
+    #[cfg(feature = "ckr")]
+    {
+        println!("  Tunnel routing (CKR):");
+        println!("    getTunnelRouting, setTunnelRouting remote_subnets=<JSON>");
+    }
     println!("  Remote queries:");
     println!("    getNodeInfo key=<hex>, debug_remoteGetSelf key=<hex>");
     println!("    debug_remoteGetPeers key=<hex>, debug_remoteGetTree key=<hex>");

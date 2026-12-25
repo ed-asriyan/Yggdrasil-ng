@@ -213,6 +213,20 @@ pub async fn run_ctl(
             ]);
         }
 
+        "gettunnelrouting" => {
+            print_kv(response, &[
+                ("Enabled", "enabled"),
+                ("Yggdrasil routing", "yggdrasil_routing"),
+                ("Install system routes", "install_system_routes"),
+            ]);
+            if let Some(subnets) = response.get("remote_subnets").and_then(|v| v.as_object()) {
+                for (key, cidrs) in subnets {
+                    let cidrs: Vec<&str> = cidrs.as_array().into_iter().flatten().filter_map(|c| c.as_str()).collect();
+                    println!("  {}: {}", key, cidrs.join(", "));
+                }
+            }
+        }
+
         "getdebug" => {
             print_kv(response, &[
                 ("Tree nodes known",      "tree_node_count"),

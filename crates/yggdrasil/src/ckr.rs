@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 #[cfg(not(target_os = "android"))]
@@ -8,6 +9,7 @@ use route_manager::RouteManager;
 
 use crate::address::{is_valid_address, is_valid_subnet};
 use crate::config::TunnelRoutingConfig;
+use crate::ipv6rwc::ReadWriteCloser;
 
 const INETV4_PREFIXES: &[&str] = &[
     "0.0.0.0/5", "8.0.0.0/7", "11.0.0.0/8", "12.0.0.0/6", "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/3",
@@ -419,14 +421,20 @@ pub fn install_routes(
 
 #[cfg(not(target_os = "android"))]
 pub fn install_routes(config: &TunnelRoutingConfig, tun_name: &str, self_key: &[u8; 32]) -> Result<(), String> {
-    if !config.enable || !config.install_system_routes {
-        return Ok(());
-    }
+    let cidrs = system_routes(config, self_key)?;
+    add_system_routes(&cidrs, tun_name)
+}
 
-    // Collect all unique CIDRs from the config (expanded, excludes applied).
-    // Skip entries whose destination is this node itself — those are handled
-    // by the OS's native routing and should not be steered into the TUN.
+/// The CIDRs of the config that get a system route: expanded, excludes applied,
+/// without duplicates, in the order of the config. Entries whose destination is
+/// this node itself are skipped: those are handled by the OS's native routing
+/// and should not be steered into the TUN.
+#[cfg(not(target_os = "android"))]
+fn system_routes(config: &TunnelRoutingConfig, self_key: &[u8; 32]) -> Result<Vec<IpNet>, String> {
     let mut cidrs: Vec<IpNet> = Vec::new();
+    if !config.enable || !config.install_system_routes {
+        return Ok(cidrs);
+    }
     let mut seen: HashSet<IpNet> = HashSet::new();
     for (pubkey_hex, subnet_list) in &config.remote_subnets {
         if parse_pubkey(pubkey_hex).ok().as_ref() == Some(self_key) {
@@ -441,7 +449,11 @@ pub fn install_routes(config: &TunnelRoutingConfig, tun_name: &str, self_key: &[
             }
         }
     }
+    Ok(cidrs)
+}
 
+#[cfg(not(target_os = "android"))]
+fn add_system_routes(cidrs: &[IpNet], tun_name: &str) -> Result<(), String> {
     if cidrs.is_empty() {
         return Ok(());
     }
@@ -451,7 +463,7 @@ pub fn install_routes(config: &TunnelRoutingConfig, tun_name: &str, self_key: &[
     let mut installed: usize = 0;
     let mut failed: usize = 0;
 
-    for cidr in &cidrs {
+    for cidr in cidrs {
         let route = route_manager::Route::new(cidr.network(), cidr.prefix_len())
             .with_if_name(tun_name.to_string());
 
@@ -482,25 +494,15 @@ pub fn remove_routes(_config: &TunnelRoutingConfig, _tun_name: &str, _self_key: 
 
 #[cfg(not(target_os = "android"))]
 pub fn remove_routes(config: &TunnelRoutingConfig, tun_name: &str, self_key: &[u8; 32]) {
-    if !config.enable || !config.install_system_routes {
-        return;
+    if let Ok(cidrs) = system_routes(config, self_key) {
+        delete_system_routes(&cidrs, tun_name);
     }
+}
 
-    let mut cidrs: Vec<IpNet> = Vec::new();
-    let mut seen: HashSet<IpNet> = HashSet::new();
-    for (pubkey_hex, subnet_list) in &config.remote_subnets {
-        if parse_pubkey(pubkey_hex).ok().as_ref() == Some(self_key) {
-            continue;
-        }
-        let non_tilde_entries: Vec<String> = subnet_list.iter().filter(|s| !s.trim().starts_with('~')).cloned().collect();
-        let route_list = normalize_subnet_entries(&non_tilde_entries);
-        if let Ok(expanded) = expand_cidrs(&route_list) {
-            for prefix in expanded {
-                if seen.insert(prefix) {
-                    cidrs.push(prefix);
-                }
-            }
-        }
+#[cfg(not(target_os = "android"))]
+fn delete_system_routes(cidrs: &[IpNet], tun_name: &str) {
+    if cidrs.is_empty() {
+        return;
     }
 
     let mut manager = match RouteManager::new() {
@@ -511,13 +513,99 @@ pub fn remove_routes(config: &TunnelRoutingConfig, tun_name: &str, self_key: &[u
         }
     };
 
-    for cidr in &cidrs {
+    for cidr in cidrs {
         let route = route_manager::Route::new(cidr.network(), cidr.prefix_len())
             .with_if_name(tun_name.to_string());
         if let Err(e) = manager.delete(&route) {
             tracing::debug!("Failed to remove route {}: {}", cidr, e);
         }
     }
+}
+
+/// The tunnel routing of a running node: changes `remote_subnets` without a
+/// restart, together with the system routes that belong to them.
+///
+/// Changes live until the process exits, the config file is not written. The
+/// other options of `[tunnel_routing]` are fixed at startup.
+pub struct TunnelRouting {
+    rwc: Arc<ReadWriteCloser>,
+    self_key: [u8; 32],
+    /// `None` without a TUN: there are no system routes then.
+    tun_name: Option<String>,
+    /// What is in effect now. The lock is held for the whole change, so that
+    /// the table and the system routes of two changes cannot mix.
+    config: Mutex<TunnelRoutingConfig>,
+}
+
+impl TunnelRouting {
+    /// `config` is the one `rwc` was created with and, with a TUN, the one its
+    /// system routes were installed from.
+    pub fn new(
+        config: TunnelRoutingConfig,
+        rwc: Arc<ReadWriteCloser>,
+        self_key: [u8; 32],
+        tun_name: Option<String>,
+    ) -> Self {
+        Self { rwc, self_key, tun_name, config: Mutex::new(config) }
+    }
+
+    /// The configuration in effect.
+    pub fn config(&self) -> TunnelRoutingConfig {
+        self.config.lock().unwrap().clone()
+    }
+
+    /// Replace all `remote_subnets`. The new ones are validated first: on an
+    /// error nothing changes.
+    pub fn set_remote_subnets(&self, remote_subnets: HashMap<String, Vec<String>>) -> Result<(), String> {
+        let mut current = self.config.lock().unwrap();
+        if !current.enable {
+            return Err("tunnel routing is disabled in the config".to_string());
+        }
+        let new = TunnelRoutingConfig { remote_subnets, ..current.clone() };
+        self.rwc.set_ckr(CryptoKey::new(&new, &self.self_key)?);
+        self.update_system_routes(&current, &new);
+        *current = new;
+        Ok(())
+    }
+
+    /// Remove the system routes. Call it before the TUN is closed.
+    pub fn close(&self) {
+        if let Some(tun_name) = &self.tun_name {
+            remove_routes(&self.config.lock().unwrap(), tun_name, &self.self_key);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn update_system_routes(&self, _old: &TunnelRoutingConfig, _new: &TunnelRoutingConfig) {}
+
+    /// Touches only the routes that differ, so the traffic of the others is
+    /// not interrupted.
+    #[cfg(not(target_os = "android"))]
+    fn update_system_routes(&self, old: &TunnelRoutingConfig, new: &TunnelRoutingConfig) {
+        let Some(tun_name) = &self.tun_name else { return };
+        let (old, new) = match (system_routes(old, &self.self_key), system_routes(new, &self.self_key)) {
+            (Ok(old), Ok(new)) => (old, new),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!("CKR system routes not updated: {}", e);
+                return;
+            }
+        };
+        let (stale, added) = route_changes(&old, &new);
+        delete_system_routes(&stale, tun_name);
+        if let Err(e) = add_system_routes(&added, tun_name) {
+            tracing::warn!("CKR system routes not updated: {}", e);
+        }
+    }
+}
+
+/// The routes only in `old` and the routes only in `new`.
+#[cfg(not(target_os = "android"))]
+fn route_changes(old: &[IpNet], new: &[IpNet]) -> (Vec<IpNet>, Vec<IpNet>) {
+    let only = |a: &[IpNet], b: &[IpNet]| {
+        let b: HashSet<&IpNet> = b.iter().collect();
+        a.iter().filter(|net| !b.contains(net)).copied().collect()
+    };
+    (only(old, new), only(new, old))
 }
 
 #[cfg(test)]
@@ -1244,5 +1332,131 @@ mod tests {
         assert!(ckr.v6.is_empty());
         // Covers: multiple entries in ip_addresses (IPv4 + bare + IPv6), deprecated ipv4_address present but ignored per the new precedence rule,
         // and that CKR route parsing still succeeds (the core of the "TUN assignment only" intent of the original test).
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn test_route_changes() {
+        let nets = |list: &[&str]| -> Vec<IpNet> { list.iter().map(|s| s.parse().unwrap()).collect() };
+        let old = nets(&["10.0.0.1/32", "10.0.0.2/32", "2001:db8::/64"]);
+        let new = nets(&["10.0.0.2/32", "10.0.0.3/32", "2001:db8::/64"]);
+        let (stale, added) = route_changes(&old, &new);
+        assert_eq!(stale, nets(&["10.0.0.1/32"]));
+        assert_eq!(added, nets(&["10.0.0.3/32"]));
+        assert_eq!(route_changes(&new, &new), (vec![], vec![]));
+    }
+
+    /// Two linked nodes, no TUN: the routes change while the link and the
+    /// session stay.
+    #[tokio::test]
+    async fn test_set_remote_subnets_on_a_running_node() {
+        use crate::config::Config;
+        use crate::core::Core;
+        use ed25519_dalek::SigningKey;
+        use std::time::Duration;
+
+        async fn node(seed: u8, config: Config) -> (Arc<Core>, Arc<ReadWriteCloser>, TunnelRouting) {
+            let routing = config.tunnel_routing.clone();
+            let core = Core::new(SigningKey::from_bytes(&[seed; 32]), config);
+            core.init_links().await;
+            core.start().await;
+            let rwc = ReadWriteCloser::new(core.clone(), core.mtu(), Some(&routing), None);
+            core.set_path_notify(rwc.clone());
+            let manager = TunnelRouting::new(routing, rwc.clone(), *core.public_key(), None);
+            (core, rwc, manager)
+        }
+        fn packet(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+            let mut p = vec![0u8; 20];
+            p[0] = 0x45;
+            p[3] = 20;
+            p[12..16].copy_from_slice(&src);
+            p[16..20].copy_from_slice(&dst);
+            p
+        }
+        /// Sends the packet until it arrives, or for a second when it must not
+        async fn passes(from: &ReadWriteCloser, to: &ReadWriteCloser, p: &[u8], wait: Duration) -> bool {
+            let mut buf = vec![0u8; 65535];
+            let receive = async {
+                loop {
+                    if to.read(&mut buf).await.unwrap() == p {
+                        return;
+                    }
+                }
+            };
+            let send = async {
+                loop {
+                    from.write(p).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::select! {
+                _ = receive => true,
+                _ = send => unreachable!(),
+                _ = tokio::time::sleep(wait) => false,
+            }
+        }
+        let long = Duration::from_secs(20);
+        let short = Duration::from_secs(1);
+
+        // A free port for the link
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let uri = format!("tcp://127.0.0.1:{}", port);
+        let base = || Config {
+            listen: vec![],
+            multicast_interfaces: vec![],
+            tunnel_routing: TunnelRoutingConfig { enable: true, ..Default::default() },
+            ..Config::default()
+        };
+        let (exit, exit_rwc, exit_routing) = node(1, Config { listen: vec![uri.clone()], ..base() }).await;
+        let (user, user_rwc, user_routing) = node(2, Config { peers: vec![uri], ..base() }).await;
+        let exit_key = hex::encode(exit.public_key());
+        let user_key = hex::encode(user.public_key());
+        let table = |key: &str, cidr: &str| HashMap::from([(key.to_string(), vec![cidr.to_string()])]);
+
+        let out = packet([10, 0, 0, 2], [1, 1, 1, 1]);
+        let back = packet([1, 1, 1, 1], [10, 0, 0, 2]);
+
+        // Only the user has a route: the exit does not know its address
+        user_routing.set_remote_subnets(table(&exit_key, "0.0.0.0/0")).unwrap();
+        let start = std::time::Instant::now();
+        while !user.get_peers().await.iter().any(|p| p.up) {
+            assert!(start.elapsed() < long, "the nodes did not connect");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!passes(&user_rwc, &exit_rwc, &out, short).await);
+
+        // Added: both ways work
+        exit_routing.set_remote_subnets(table(&user_key, "10.0.0.2/32")).unwrap();
+        assert!(passes(&user_rwc, &exit_rwc, &out, long).await);
+        assert!(passes(&exit_rwc, &user_rwc, &back, long).await);
+        assert_eq!(exit_routing.config().remote_subnets, table(&user_key, "10.0.0.2/32"));
+
+        // Rejected: nothing changes
+        assert!(exit_routing.set_remote_subnets(table("beef", "10.0.0.3/32")).is_err());
+        assert!(exit_routing.set_remote_subnets(table(&user_key, "10.0.0.300/32")).is_err());
+        assert_eq!(exit_routing.config().remote_subnets, table(&user_key, "10.0.0.2/32"));
+        assert!(passes(&user_rwc, &exit_rwc, &out, long).await);
+
+        // The address belongs to another key now, then to nobody
+        exit_routing.set_remote_subnets(table(&other_key_hex(), "10.0.0.2/32")).unwrap();
+        assert!(!passes(&user_rwc, &exit_rwc, &out, short).await);
+        exit_routing.set_remote_subnets(HashMap::new()).unwrap();
+        assert!(!passes(&user_rwc, &exit_rwc, &out, short).await);
+
+        // The link was up all the time
+        let peers = user.get_peers().await;
+        assert!(peers.iter().any(|p| p.up && p.uptime_secs >= 2.0), "the link was restarted");
+
+        let _ = user.close().await;
+        let _ = exit.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_set_remote_subnets_needs_ckr_enabled() {
+        let config = crate::config::Config::default();
+        let core = crate::core::Core::new(ed25519_dalek::SigningKey::from_bytes(&[4; 32]), config.clone());
+        let rwc = ReadWriteCloser::new(core.clone(), core.mtu(), Some(&config.tunnel_routing), None);
+        let routing = TunnelRouting::new(config.tunnel_routing, rwc, *core.public_key(), None);
+        assert!(routing.set_remote_subnets(HashMap::new()).is_err());
     }
 }

@@ -1,4 +1,6 @@
 use arc_swap::ArcSwap;
+#[cfg(feature = "ckr")]
+use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap as HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -48,8 +50,9 @@ pub struct ReadWriteCloser {
     /// Starts as `core.mtu()`, then `set_mtu()` lowers it to the TUN
     /// interface MTU after the kernel may have clamped `if_mtu`.
     mtu: AtomicU32,
+    /// `None` while CKR is disabled. Replaced as a whole by `set_ckr()`.
     #[cfg(feature = "ckr")]
-    ckr: Option<CryptoKey>,
+    ckr: ArcSwapOption<CryptoKey>,
     firewall: Option<Arc<Firewall>>,
 }
 
@@ -101,7 +104,7 @@ impl ReadWriteCloser {
             }),
             mtu: AtomicU32::new(mtu.clamp(1280, 65535) as u32),
             #[cfg(feature = "ckr")]
-            ckr,
+            ckr: ArcSwapOption::from_pointee(ckr),
             firewall,
         })
     }
@@ -129,8 +132,11 @@ impl ReadWriteCloser {
             let is_ip4 = packet[0] & 0xf0 == 0x40;
             let is_ip6 = packet[0] & 0xf0 == 0x60;
 
+            // One snapshot per packet: a concurrent `set_ckr()` applies to the next one
             #[cfg(feature = "ckr")]
-            let ckr_active = self.ckr.is_some();
+            let ckr = self.ckr.load();
+            #[cfg(feature = "ckr")]
+            let ckr_active = ckr.is_some();
             #[cfg(not(feature = "ckr"))]
             let ckr_active = false;
 
@@ -169,7 +175,7 @@ impl ReadWriteCloser {
 
             // CKR path: dual-mode validation
             #[cfg(feature = "ckr")]
-            if let Some(ref ckr) = self.ckr {
+            if let Some(ckr) = ckr.as_deref() {
                 let accepted = self.ckr_read_validate(ckr, packet, is_ip4, is_ip6, &from_key).await;
                 if !accepted {
                     continue;
@@ -249,7 +255,7 @@ impl ReadWriteCloser {
 
         // CKR path: handle IPv4 and non-Yggdrasil IPv6 destinations
         #[cfg(feature = "ckr")]
-        if let Some(ref ckr) = self.ckr {
+        if let Some(ckr) = self.ckr.load().as_deref() {
             let is_ip4 = buf.first().map_or(false, |b| b & 0xf0 == 0x40);
             if !is_ip4 && !is_ip6 {
                 return Ok(buf.len()); // silently drop non-IP
@@ -457,6 +463,14 @@ impl ReadWriteCloser {
     }
 
     // --- CKR helper methods ---
+
+    /// Replace the CKR routing table while the node runs. Links, sessions and
+    /// known keys are not affected; packets already in flight finish with the
+    /// old table.
+    #[cfg(feature = "ckr")]
+    pub fn set_ckr(&self, ckr: CryptoKey) {
+        self.ckr.store(Some(Arc::new(ckr)));
+    }
 
     /// CKR inbound validation: check whether a received packet should be
     /// delivered to the TUN based on CKR routing rules.
