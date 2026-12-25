@@ -1,0 +1,76 @@
+name: YggMesh release
+
+# Static binaries of this branch for the YggMesh routers and exit nodes
+# (https://github.com/ed-asriyan/YggMesh). To release, push a tag
+# "yggmesh-<upstream version>-<build>", e.g. yggmesh-0.3.3-1. The names of the
+# files are the ones of the upstream releases, their checksums are in the notes.
+
+on:
+  push:
+    tags: ["yggmesh-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, arch: amd64, toolchain: stable }
+          - { target: aarch64-unknown-linux-musl, arch: arm64, toolchain: stable }
+          # Tier 3 targets: std is built from source (see Cross.toml)
+          - { target: mips-unknown-linux-musl, arch: mips, toolchain: nightly }
+          - { target: mipsel-unknown-linux-musl, arch: mipsel, toolchain: nightly }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: ${{ matrix.toolchain == 'nightly' && 'rust-src' || '' }}
+
+      - run: cargo install cross
+
+      - run: cross +${{ matrix.toolchain }} build --release --target ${{ matrix.target }} -p yggdrasil
+
+      - run: cp target/${{ matrix.target }}/release/yggdrasil yggdrasil-${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yggdrasil-${{ matrix.arch }}
+          path: yggdrasil-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Yggdrasil-ng with tunnel routing (CKR) that can be changed at runtime, for YggMesh."
+            echo '```'
+            sha256sum yggdrasil-*
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" yggdrasil-* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file notes.md
